@@ -1,23 +1,28 @@
 """Render a stage document (Markdown) to PDF, server-side.
 
-The goal is a plain document that looks like it was typed into Google Docs with
-default settings and exported — nothing fancier:
+The goal is the document's plain text, as if it were typed into a brand-new
+Google Doc with nothing changed from the defaults, then downloaded as PDF:
 
 * US Letter, 1-inch margins.
 * Arial 11pt, black. The real Arial is used when the OS provides it (it ships on
   macOS and Windows); otherwise the bundled Arimo face is used — it is
   metrically and visually identical to Arial (the same stand-in Google's tooling
   uses), and Microsoft's Arial.ttf is not redistributable.
-* 1.15 line spacing, uniform — no extra space between paragraphs, list items, or
-  before headings.
-* Bold for field labels / emphasis.
-* Numbered lists and bullet lists ("jot notes") with a standard hanging indent.
+* "Normal text" for everything: 1.15 line spacing, 0pt before and after.
+  No bold, italics, heading sizes or colours — headings are ordinary lines.
+* Paragraphs, headings and lists are parted by one empty line, the way you
+  separate them when typing; items within a list are not.
+* Numbered and bulleted lists use Google Docs' default list formatting: marker
+  at 0.25", text at 0.5", +0.5" per nesting level, glyphs ● ○ ■. Numbering
+  keeps the document's own numbers (Stage 1 numbers seeds continuously across
+  both sides).
+* Tables: Google Docs' default table — 1pt black borders, 5pt cell padding.
 
 The document is laid out by hand rather than through an HTML renderer so the
 spacing, indents and page geometry match Google Docs exactly. Everything the
-Markdown might carry beyond the above — headings, inline code spans, italics,
-links, block quotes, horizontal rules — is folded down to a plain paragraph,
-bold, or a list item.
+Markdown might carry beyond the above — headings, bold, inline code spans,
+italics, links, block quotes, horizontal rules — is folded down to a plain
+paragraph or a list item.
 """
 
 from __future__ import annotations
@@ -69,7 +74,7 @@ _FONT_SIZE = 11.0
 _LINE_HEIGHT = _FONT_SIZE * 1.15   # Google Docs default 1.15 line spacing
 _LIST_INDENT = 36.0      # text indent per nesting level (0.5")
 _MARKER_OFFSET = 18.0    # marker sits this far left of its item's text (0.25")
-_BULLETS = ["●", "○", "▪"]  # Google Docs level glyphs
+_BULLETS = ["●", "○", "■"]  # Google Docs level glyphs
 
 
 # --- parse Markdown -> a flat list of blocks ------------------------------
@@ -121,7 +126,14 @@ class _Parser(HTMLParser):
             self._bold += 1
         elif tag in ("ul", "ol"):
             self._flush()
-            self._lists.append([tag == "ol", 0])
+            start = 1
+            if tag == "ol":
+                try:
+                    start = int(dict(attrs).get("start") or 1)
+                except ValueError:
+                    pass
+            # The counter is pre-incremented per <li>, so store start - 1.
+            self._lists.append([tag == "ol", start - 1])
         elif tag == "li":
             self._flush()
             if self._lists:
@@ -218,10 +230,13 @@ class _Doc(FPDF):
         self.set_font(_FAMILY, size=_FONT_SIZE)
 
     def _write_runs(self, runs: list[Run]) -> None:
-        for text, bold in runs:
-            self.set_font(_FAMILY, "B" if bold else "", _FONT_SIZE)
-            self.write(_LINE_HEIGHT, text)
+        # Plain text: the bold flag the parser records is deliberately ignored.
         self.set_font(_FAMILY, "", _FONT_SIZE)
+        self.write(_LINE_HEIGHT, "".join(text for text, _ in runs))
+        self.ln(_LINE_HEIGHT)
+
+    def blank_line(self) -> None:
+        """One empty Normal-text line, as pressing Enter twice leaves."""
         self.ln(_LINE_HEIGHT)
 
     def paragraph(self, runs: list[Run]) -> None:
@@ -230,12 +245,12 @@ class _Doc(FPDF):
         self._write_runs(runs)
 
     def heading(self, runs: list[Run], level: int = 1) -> None:
-        # Visually just a bold line at the normal pitch; also registers a PDF
+        # Visually an ordinary line of Normal text; also registers a PDF
         # outline entry so readers get a navigable sidebar (no visible TOC page).
         name = " ".join("".join(t for t, _ in runs).split())
         if name:
             self.start_section(name, level=max(0, min(level - 1, 3)), strict=False)
-        self.paragraph([(text, True) for text, _ in runs])
+        self.paragraph(runs)
 
     def list_item(self, block: Block) -> None:
         text_x = _MARGIN + _LIST_INDENT * (block.level + 1)
@@ -255,13 +270,15 @@ class _Doc(FPDF):
     def render_table(self, rows: list[list[str]]) -> None:
         self.set_x(_MARGIN)
         self.set_left_margin(_MARGIN)
-        self.set_font(_FAMILY, "", 10)
-        self.set_draw_color(180, 180, 180)
+        self.set_font(_FAMILY, "", _FONT_SIZE)
+        self.set_draw_color(0, 0, 0)
+        self.set_line_width(1)
         with self.table(
             borders_layout="ALL",
-            line_height=10 * 1.15,
+            line_height=_LINE_HEIGHT,
+            padding=5,
             first_row_as_headings=True,
-            headings_style=FontFace(emphasis="BOLD", fill_color=(255, 255, 255)),
+            headings_style=FontFace(emphasis=None, fill_color=(255, 255, 255)),
             # fpdf2 defaults to a page-centered table, vertically-middled cells,
             # and justified text — none of which match a plain Sheets/Docs
             # export. Pin all three to plain top-left, like the rest of the doc.
@@ -274,7 +291,6 @@ class _Doc(FPDF):
                 for cell in r:
                     row.cell(cell)
         self.set_font(_FAMILY, "", _FONT_SIZE)
-        self.ln(_LINE_HEIGHT)
 
 
 def render_pdf(*, title: str, position: str | None, stage: int, markdown_text: str) -> bytes:
@@ -287,7 +303,12 @@ def render_pdf(*, title: str, position: str | None, stage: int, markdown_text: s
     doc = _Doc()
     doc.set_title(title)
 
+    previous: Block | None = None
     for b in blocks:
+        # Blocks are parted by an empty line, except consecutive list items.
+        if previous is not None and not (previous.kind == "li" and b.kind == "li"):
+            doc.blank_line()
+        previous = b
         if b.kind == "heading":
             doc.heading(b.runs, b.level)
         elif b.kind == "li":

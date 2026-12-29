@@ -39,6 +39,8 @@ from .extensions import db
 from .models import ChatMessage, Motion
 
 HEARTBEAT_SECONDS = 3
+#: How much of the model's thinking a reconnecting page is sent.
+THINKING_TAIL = 4000
 #: A job that hasn't checked in for this long is presumed dead.
 STALE_AFTER = timedelta(seconds=30)
 
@@ -69,6 +71,9 @@ class Job:
     #: Partial text so far, served to pages that reconnect mid-turn.
     reply: str = ""
     document: str = ""
+    #: The tail of the model's visible thinking, and the current step's label.
+    thinking: str = ""
+    status: str = ""
 
 
 #: Jobs running in *this* process. Only used for partial text and a fast
@@ -90,6 +95,7 @@ def _clear(motion: Motion) -> None:
     motion.generation_stage = None
     motion.generation_message_id = None
     motion.generation_heartbeat_at = None
+    motion.generation_started_at = None
 
 
 def _drop_message(message_id: uuid.UUID | None) -> None:
@@ -116,11 +122,16 @@ def progress_json(motion: Motion) -> dict | None:
     if motion.generation_id is None:
         return None
     job = _jobs.get(motion.generation_id)
+    started = motion.generation_started_at
     return {
+        # Elapsed rather than a timestamp, so the page's clock can be wrong.
+        "elapsedMs": int((_now() - started).total_seconds() * 1000) if started else 0,
         "kind": motion.generation_kind,
         "stage": motion.generation_stage,
         "reply": job.reply if job else "",
         "document": job.document if job else "",
+        "thinking": job.thinking if job else "",
+        "status": job.status if job else "",
     }
 
 
@@ -166,6 +177,7 @@ def start(
     motion.generation_stage = stage
     motion.generation_message_id = user_message_id
     motion.generation_heartbeat_at = _now()
+    motion.generation_started_at = _now()
     motion.generation_error = None
     db.session.commit()
 
@@ -246,6 +258,10 @@ def _generate(job: Job, motion: Motion):
                 job.reply += delta
             elif name == "document":
                 job.document += delta
+            elif name == "thinking":
+                job.thinking = (job.thinking + delta)[-THINKING_TAIL:]
+            elif name == "status":
+                job.status = delta
             job.frames.put(("delta", {"field": name, "text": delta}))
     raise llm.LLMError("The response ended before it was complete.")
 

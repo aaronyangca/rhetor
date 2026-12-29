@@ -16,11 +16,11 @@ from flask import current_app
 from .. import crypto
 from ..models import Motion, User
 from . import anthropic_provider, catalogue, gemini_provider, openai_provider, openrouter_provider
-from .base import Generation, InvalidProviderKey, LLMError, Turn, unescape_literal_escapes
+from .base import Generation, InvalidProviderKey, LLMError, Progress, Turn, unescape_literal_escapes
 from .streaming import StructuredStreamParser
 from .tracing import traced_generation
 from .prompts import ADVANCE_INSTRUCTIONS, FIRST_TURN_INSTRUCTIONS, system_prompt
-from .schemas import FIRST_TURN_SCHEMA, TURN_SCHEMA
+from .schemas import ADVANCE_SCHEMA, FIRST_TURN_SCHEMA, TURN_SCHEMA
 
 # Stage 2's Evidence field needs real-world facts and precedents, so search is
 # enabled there and nowhere else — Stage 1 is ideation and Stage 3 is ranking
@@ -50,6 +50,12 @@ def _provider_key(user: User, provider: str) -> str:
     return crypto.decrypt(ciphertext)
 
 
+def _max_tokens(provider: str) -> int:
+    if provider == "openrouter":
+        return current_app.config["OPENROUTER_MAX_TOKENS"]
+    return current_app.config["LLM_MAX_TOKENS"]
+
+
 def _model_for(motion: Motion) -> str:
     return catalogue.resolve(motion.provider, motion.model)
 
@@ -69,7 +75,7 @@ def generate(
     if impl is None:
         raise LLMError(f"Unknown provider '{provider}'", status=400)
 
-    max_tokens = current_app.config["LLM_MAX_TOKENS"]
+    max_tokens = _max_tokens(provider)
     with traced_generation(
         name="llm.generate",
         provider=provider,
@@ -123,7 +129,13 @@ def turn_context(motion: Motion, stage: int) -> dict:
         "model": _model_for(motion),
         "system": system,
         "history": _history_for_stage(motion, stage),
-        "schema": FIRST_TURN_SCHEMA if first_turn else TURN_SCHEMA,
+        "schema": (
+            FIRST_TURN_SCHEMA
+            if first_turn
+            else TURN_SCHEMA
+            if motion.document(stage)
+            else ADVANCE_SCHEMA  # nothing to edit yet: write it whole
+        ),
         "web_search": stage in WEB_SEARCH_STAGES,
     }
 
@@ -159,7 +171,7 @@ def advance_context(motion: Motion, to_stage: int) -> dict:
         "model": _model_for(motion),
         "system": system,
         "history": history,
-        "schema": TURN_SCHEMA,
+        "schema": ADVANCE_SCHEMA,
         "web_search": to_stage in WEB_SEARCH_STAGES,
     }
 
@@ -173,11 +185,10 @@ def run_advance(motion: Motion, to_stage: int) -> Generation:
 #: PROVIDER_IMPLS cannot, for reasons specific to each: Gemini has to run
 #: research as a separate ungrounded-then-grounded pair (nothing to stream
 #: during that first leg), and Anthropic cannot force the submit tool while
-#: search is available (streaming depends on forcing it). OpenRouter's `:online`
-#: suffix is handled identically in generate() and stream() — verified live,
-#: a real Stage 2 call streamed its first character at 2.5s and kept flowing
-#: for the full ~140s instead of sitting silent. OpenAI's stream() already
-#: filters web-search-progress events down to just the output-text deltas,
+#: search is available (streaming depends on forcing it). OpenRouter's
+#: research leg runs before either generate() or stream(), and the document
+#: then streams as usual — the page shows "working" through the research.
+#: OpenAI's stream() already filters web-search-progress events down to just the output-text deltas,
 #: so it should work the same way, but that path hasn't been exercised live.
 SEARCH_CAPABLE_STREAMING_PROVIDERS = {"openrouter"}
 
@@ -196,6 +207,16 @@ def supports_streaming(provider: str, *, web_search: bool) -> bool:
     return not web_search or provider in SEARCH_CAPABLE_STREAMING_PROVIDERS
 
 
+_WRITING = {"reply": "Writing the reply", "document": "Writing the document"}
+
+
+def _needs_document(schema: dict) -> bool:
+    """Opening a stage must produce its document; a first turn may legitimately
+    return an empty one (it is asking for the motion or position)."""
+    return "title" not in schema.get("properties", {})
+_EDITING = "Editing the document"
+
+
 def stream_generation(
     *,
     user: User,
@@ -208,7 +229,8 @@ def stream_generation(
 ) -> Iterator[tuple[str, str, Generation | None]]:
     """Run a turn, yielding `(field, delta, result)` as the answer is written.
 
-    Every tuple but the last carries a text delta for `reply` or `document`
+    Every tuple but the last carries a text delta for `reply` or `document`,
+    a `thinking` delta, or a `status` label (which replaces the previous one),
     and a null result; the final one carries the assembled Generation. Callers
     persist on that last tuple, so a stream that dies partway writes nothing.
     """
@@ -216,9 +238,11 @@ def stream_generation(
     if impl is None:
         raise LLMError(f"Unknown provider '{provider}'", status=400)
 
-    max_tokens = current_app.config["LLM_MAX_TOKENS"]
+    max_tokens = _max_tokens(provider)
     parser = StructuredStreamParser()
     raw: list[str] = []
+    status = ""
+    edit_turn = "edits" in schema.get("properties", {})
 
     with traced_generation(
         name="llm.stream_generation",
@@ -240,12 +264,45 @@ def stream_generation(
                 web_search=web_search,
                 max_tokens=max_tokens,
             ):
+                if isinstance(chunk, Progress):
+                    if chunk.kind == "thinking" and status != "Thinking":
+                        status = "Thinking"
+                        yield "status", status, None
+                    yield chunk.kind, chunk.text, None
+                    if chunk.kind == "status":
+                        status = chunk.text
+                    continue
                 raw.append(chunk)
                 for field, delta in parser.feed(chunk):
+                    label = _WRITING.get(field)
+                    if label and status != label:
+                        status = label
+                        yield "status", status, None
                     yield field, delta, None
+                if edit_turn and "reply" in parser.finished and status != _EDITING:
+                    # The edits come after the reply and aren't streamed as
+                    # text; say what the remaining wait is for.
+                    status = _EDITING
+                    yield "status", status, None
 
+            # A field that was started but never closed is a cut-off answer,
+            # whatever the provider reported. This used to fall through to the
+            # streamed text: a Stage 3 stream that simply stopped ~1,400
+            # characters in (no error, no length limit) was saved as the
+            # finished document, cut off mid-sentence.
+            cut = [f for f in ("reply", "document") if parser.values[f] and f not in parser.finished]
+            if cut:
+                what = "the document" if "document" in cut else "the reply"
+                raise LLMError(
+                    f"The response stopped partway through {what} — the model's "
+                    f"stream ended before it finished. Nothing was saved — try again."
+                )
             if "reply" not in parser.finished and "document" not in parser.finished:
                 raise LLMError("The response ended before anything usable arrived.")
+            if "document" in schema.get("properties", {}) and "document" not in parser.finished and _needs_document(schema):
+                raise LLMError(
+                    "The response ended without the document. Nothing was saved — try again."
+                )
 
             # Parse the whole payload for the fields the incremental pass
             # ignores (title, motionText, position); fall back to the streamed
@@ -253,6 +310,13 @@ def stream_generation(
             try:
                 payload = json.loads("".join(raw))
             except json.JSONDecodeError:
+                if "edits" in schema.get("properties", {}):
+                    # The edits only exist in the parsed JSON; without it the
+                    # turn would quietly change nothing.
+                    raise LLMError(
+                        "The model's response was malformed, so its edits couldn't "
+                        "be read. Nothing was changed — send your message again."
+                    )
                 payload = {}
 
             payload.setdefault("reply", parser.values["reply"])
@@ -345,9 +409,20 @@ def _document_context(motion: Motion, stage: int) -> str:
         )
     return (
         f"## Current Stage {stage} document\n\n{current}\n\n"
-        f"Return the complete revised document in `document`, incorporating "
-        f"whatever the user asks for. Leave everything they did not ask you to "
-        f"change exactly as it is."
+        f"## This turn\n\n"
+        f"Never rewrite this document. Change it only through `edits`: each "
+        f"edit copies an exact passage from the document above into `find` and "
+        f"gives its replacement in `replace` (empty `replace` deletes; empty "
+        f"`find` appends at the end). Keep every edit as small as the request "
+        f"allows — the seed, field or line concerned, not its whole section — "
+        f"and make `find` long enough to occur only once. Everything you do not "
+        f"edit stays exactly as it is, so never re-type unchanged text. If "
+        f"removing or adding an item shifts numbering or a count line, edit "
+        f"those lines too.\n\n"
+        f"If the message asks for no change — an acknowledgement like \"ok "
+        f"then\", a question, discussion — return an empty `edits` list. Either "
+        f"way, say in `reply` briefly what you changed, or answer the question; "
+        f"don't summarise the document."
     )
 
 

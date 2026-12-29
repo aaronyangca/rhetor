@@ -39,6 +39,13 @@ class Config:
     ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL")
     GEMINI_MODEL = os.environ.get("GEMINI_MODEL")
     LLM_MAX_TOKENS = int(os.environ.get("LLM_MAX_TOKENS", "16000"))
+    # OpenRouter's reasoning models count hidden thinking against the same
+    # limit, and a full Stage 2 document (every Stage 1 seed developed and
+    # scored) runs past 16,000 tokens on its own — a 50-seed pool was cut off
+    # ~25k characters in. DeepSeek V4.1 Flash allows ~940k output tokens, and
+    # only tokens actually generated are billed, so the higher ceiling costs
+    # nothing unless a document needs it.
+    OPENROUTER_MAX_TOKENS = int(os.environ.get("OPENROUTER_MAX_TOKENS", "64000"))
 
     # Where links in emails point (password reset). Must be set in production;
     # never derived from the request, since a spoofed Host/Origin header would

@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm'
 /**
  * The two voices are made legible by a border, not a fill: the user's message
  * sits in a bordered surface at the right; Rhetor's reply has no surface at
- * all — full column width, a small muted label above it, then prose.
+ * all — full column width, just prose, with no name label above it.
  */
 export function ChatBubble({ role, content }: { role: 'user' | 'assistant'; content: string }) {
   if (role === 'user') {
@@ -19,7 +19,6 @@ export function ChatBubble({ role, content }: { role: 'user' | 'assistant'; cont
 
   return (
     <div className="max-w-full text-[15.5px] leading-[1.68]">
-      <p className="mb-3 text-[13px] text-ink-58">Rhetor</p>
       <div className="chat-prose">
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}

@@ -39,6 +39,13 @@ def _to_gemini_schema(schema: dict) -> dict:
     through fails the whole request.
     """
     cleaned = {k: v for k, v in schema.items() if k != "additionalProperties"}
+    if "enum" in cleaned:
+        # Empty-string enum values (the "no position given yet" option) are
+        # dropped: not verified against Gemini's schema subset, and a guessed
+        # position is caught server-side anyway (`_user_named_position`).
+        cleaned["enum"] = [v for v in cleaned["enum"] if v != ""]
+    if isinstance(cleaned.get("items"), dict):
+        cleaned["items"] = _to_gemini_schema(cleaned["items"])
     if "properties" in cleaned:
         cleaned["properties"] = {
             name: _to_gemini_schema(prop) if isinstance(prop, dict) else prop

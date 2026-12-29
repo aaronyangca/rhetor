@@ -18,7 +18,7 @@ import type {
   Stage,
   User,
 } from '../lib/types'
-import { PROVIDERS } from '../lib/types'
+import { PROVIDERS, applyDelta, freshLiveTurn, liveTurnFrom, type LiveTurn } from '../lib/types'
 
 const EMPTY_KEYS: ApiKeys = {
   openai: { connected: false, masked: null },
@@ -63,7 +63,7 @@ interface AppState {
 
   /** Text arriving from an in-flight turn, or null when nothing is streaming.
    *  The workspace shows this in place of the stored values while it runs. */
-  streaming: { reply: string; document: string } | null
+  streaming: LiveTurn | null
 
   loadingMotion: boolean
   sending: boolean
@@ -84,11 +84,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [catalogue, setCatalogue] = useState<ModelCatalogue | null>(null)
   const [loadingMotion, setLoadingMotion] = useState(false)
   const [sending, setSending] = useState(false)
-  const [streaming, setStreaming] = useState<{ reply: string; document: string } | null>(null)
+  const [streaming, setStreaming] = useState<LiveTurn | null>(null)
   const [advancing, setAdvancing] = useState(false)
   /** Set while following a turn this page didn't start (e.g. after a reload). */
   const [resumeKind, setResumeKind] = useState<'turn' | 'advance' | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  /** Set while dropping this page's live connection to a turn because the user
+   *  opened another motion. The turn keeps running on the server; it just
+   *  stops being shown here, and is picked up again (polling) on return. */
+  const detachingRef = useRef(false)
+  const activeMotionRef = useRef<Motion | null>(null)
+  activeMotionRef.current = activeMotion
   const [error, setError] = useState<string | null>(null)
 
   const clearError = useCallback(() => setError(null), [])
@@ -255,7 +261,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let stopped = false
     const seed = followSeed.current
     setResumeKind(followKind)
-    setStreaming({ reply: seed?.reply ?? '', document: seed?.document ?? '' })
+    setStreaming(seed ? liveTurnFrom(seed, null) : freshLiveTurn())
     ;(async () => {
       while (!stopped) {
         await new Promise((resolve) => setTimeout(resolve, 1000))
@@ -268,8 +274,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         if (stopped) return
         if (fresh.generation) {
-          const { reply, document } = fresh.generation
-          setStreaming({ reply, document })
+          const gen = fresh.generation
+          setStreaming((prev) => liveTurnFrom(gen, prev))
           continue
         }
         if (fresh.generationError) setError(fresh.generationError)
@@ -308,14 +314,53 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [clearSession])
 
-  const selectMotion = useCallback((id: string | null) => {
-    setError(null)
-    setActiveMotionId(id)
+  /** Stop showing the running turn on this page (it keeps running server-side). */
+  const detachTurn = useCallback(() => {
+    if (!abortRef.current) return
+    detachingRef.current = true
+    abortRef.current.abort()
+    abortRef.current = null
   }, [])
+
+  /** A motion nobody ever wrote in is clutter: delete it on the way out. */
+  const discardIfEmpty = useCallback((motion: Motion | null) => {
+    if (!motion || motion.generation) return
+    if (motion.messages.some((m) => m.role === 'user')) return
+    setMotions((prev) => prev.filter((m) => m.id !== motion.id))
+    api.deleteMotion(motion.id).catch(() => {
+      /* the server also sweeps stale empty motions */
+    })
+  }, [])
+
+  const selectMotion = useCallback(
+    (id: string | null) => {
+      setError(null)
+      const leaving = activeMotionRef.current
+      if (leaving && leaving.id !== id) {
+        detachTurn()
+        discardIfEmpty(leaving)
+      }
+      setActiveMotionId(id)
+    },
+    [detachTurn, discardIfEmpty],
+  )
 
   const createMotion = useCallback(
     async (provider: Provider) => {
       try {
+        // Already sitting in an empty motion for this provider: use that
+        // rather than stacking up another blank one.
+        const current = activeMotionRef.current
+        if (
+          current &&
+          current.provider === provider &&
+          !current.generation &&
+          !current.messages.some((m) => m.role === 'user')
+        ) {
+          return current.id
+        }
+        detachTurn()
+        discardIfEmpty(current)
         // No model is chosen at creation — nothing runs yet. It's set later
         // from the workspace, and defaults at call time if left alone.
         const motion = await api.createMotion(provider)
@@ -326,7 +371,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return report(err)
       }
     },
-    [applyMotion, report],
+    [applyMotion, report, detachTurn, discardIfEmpty],
   )
 
   const deleteMotion = useCallback(
@@ -364,7 +409,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const sendMessage = useCallback(
     async (content: string): Promise<boolean> => {
-      if (!activeMotion || sending) return false
+      // One turn at a time — including one this page is only following.
+      if (!activeMotion || sending || advancing || resumeKind) return false
       const motionId = activeMotion.id
 
       // Show the user's own message immediately; the server's copy replaces it.
@@ -386,15 +432,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // fall back to the one-shot endpoint rather than failing.
         let motion: Motion
         try {
-          setStreaming({ reply: '', document: '' })
+          setStreaming(freshLiveTurn())
           motion = await api.streamMessage(
             motionId,
             content,
             {
               onDelta: (field, text) =>
-                setStreaming((prev) =>
-                  prev ? { ...prev, [field]: prev[field] + text } : prev,
-                ),
+                setStreaming((prev) => (prev ? applyDelta(prev, field, text) : prev)),
             },
             controller.signal,
           )
@@ -409,6 +453,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         applyMotion(motion)
         return true
       } catch (err) {
+        // The user opened another motion: the turn carries on server-side and
+        // is shown again when they come back. Not a failure — keep everything.
+        if (err instanceof ApiError && err.code === 'aborted' && detachingRef.current) {
+          detachingRef.current = false
+          return true
+        }
         // The user hit Stop: drop the optimistic message, no error banner.
         if (err instanceof ApiError && err.code === 'aborted') {
           setActiveMotion((prev) =>
@@ -463,16 +513,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
           return false
         }
       } finally {
-        abortRef.current = null
+        if (abortRef.current === controller) abortRef.current = null
         setSending(false)
         setStreaming(null)
       }
     },
-    [activeMotion, applyMotion, sending],
+    [activeMotion, applyMotion, sending, advancing, resumeKind],
   )
 
   const advanceStage = useCallback(async () => {
-    if (!activeMotion || advancing) return
+    // Never start while another turn runs. The server would refuse it anyway,
+    // but getting that far used to take over the running turn's abort handle and
+    // wipe its live text, leaving Stop with nothing to stop.
+    if (!activeMotion || advancing || sending || resumeKind) return
     const motionId = activeMotion.id
     setAdvancing(true)
     setError(null)
@@ -481,12 +534,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     try {
       let motion: Motion
       try {
-        setStreaming({ reply: '', document: '' })
+        setStreaming(freshLiveTurn())
         motion = await api.streamAdvance(
           motionId,
           {
             onDelta: (field, text) =>
-              setStreaming((prev) => (prev ? { ...prev, [field]: prev[field] + text } : prev)),
+              setStreaming((prev) => (prev ? applyDelta(prev, field, text) : prev)),
           },
           controller.signal,
         )
@@ -500,8 +553,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       applyMotion(motion)
     } catch (err) {
-      // Stop pressed — no document was generated; nothing to report.
-      if (err instanceof ApiError && err.code === 'aborted') return
+      // Stop pressed, or the user opened another motion (the advance carries
+      // on server-side) — nothing to report either way.
+      if (err instanceof ApiError && err.code === 'aborted') {
+        detachingRef.current = false
+        return
+      }
       // Connection dropped: the server carries on, so re-sync and follow it.
       if (err instanceof ApiError && err.status === 0) {
         try {
@@ -514,11 +571,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (err instanceof ApiError) setError(err.message)
       else setError('Something went wrong.')
     } finally {
-      abortRef.current = null
+      if (abortRef.current === controller) abortRef.current = null
       setAdvancing(false)
       setStreaming(null)
     }
-  }, [activeMotion, applyMotion, advancing])
+  }, [activeMotion, applyMotion, advancing, sending, resumeKind])
 
   const goToStage = useCallback(
     async (stage: Stage) => {

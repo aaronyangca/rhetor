@@ -23,9 +23,11 @@ import { Wordmark } from '../components/Logo'
 import { SidebarMotionItem } from '../components/SidebarMotionItem'
 import { GhostIconButton } from '../components/Button'
 import { StageIndicator } from '../components/StageIndicator'
-import { ThinkingDots } from '../components/ThinkingDots'
 import { ChatBubble } from '../components/ChatBubble'
 import { DocumentView } from '../components/DocumentView'
+import { TurnProgress } from '../components/TurnProgress'
+import { parseStageCommand } from '../lib/stageCommand'
+import { Stage1View, hasStage1Shape } from '../components/Stage1View'
 import { Guide } from '../components/Guide'
 import { hasSeenGuide, markGuideSeen } from '../lib/guideStorage'
 import {
@@ -374,7 +376,7 @@ function Sidebar({
 }
 
 function TopBar({ motion }: { motion: Motion }) {
-  const { advanceStage, renameMotion, goToStage, advancing } = useApp()
+  const { advanceStage, renameMotion, goToStage, advancing, sending } = useApp()
   const [editing, setEditing] = useState(false)
   const [draftTitle, setDraftTitle] = useState(motion.title)
 
@@ -439,7 +441,12 @@ function TopBar({ motion }: { motion: Motion }) {
       />
 
       {motion.currentStage < 3 ? (
-        <button onClick={advanceStage} disabled={!currentDoc || advancing} className={btnClass}>
+        <button
+          onClick={advanceStage}
+          disabled={!currentDoc || advancing || sending}
+          title={sending ? 'Rhetor is still replying — wait for it, or press Stop first' : undefined}
+          className={btnClass}
+        >
           <span className="hidden min-[1100px]:inline">
             {advancing ? 'Generating…' : advanceLabel}
           </span>
@@ -459,29 +466,6 @@ const STAGE_HELP: Record<Stage, string> = {
   1: 'Stage 1 · Ideas. Give Rhetor the motion and your position (OG / OO / CG / CO), then think out loud. It builds a wide pool of rough argument ideas around your line — no scoring yet. When you have enough to develop, type “move to stage 2”.',
   2: 'Stage 2 · Develop & score. Rhetor fills each argument out — claim, mechanism, evidence, impact — and marks it the way a judge would, then ranks the bench. Ask it to push a mechanism, find harder evidence, or cut a weak one. When the bench is solid, type “move to stage 3”.',
   3: 'Stage 3 · Final ranking. Rhetor picks the shortlist you’d actually run and orders it by strategic fit for your bench position. Ask it to reconsider an inclusion or the order, then export when you’re done.',
-}
-
-const MOVE_VERB = /\b(move|advance|go|proceed|continue|jump|skip)\b/
-const HOLD_BACK = /\b(don'?t|do not|dont|shouldn'?t|not yet|wait|hold on|hold off|stay|remain|keep)\b/
-const NUM: Record<string, number> = { '2': 2, two: 2, '3': 3, three: 3 }
-
-/** Deterministic — never the model's judgement. Returns a target stage only for
- *  an unambiguous, explicit "move to the next stage" instruction. */
-function parseStageCommand(
-  text: string,
-  current: Stage,
-): { kind: 'help' } | { kind: 'advance'; to: Stage } | null {
-  const t = text.trim().toLowerCase()
-  if (t === '?' || t === 'help' || t === '/help') return { kind: 'help' }
-  if (!MOVE_VERB.test(t) || HOLD_BACK.test(t)) return null
-
-  let to: number | null = null
-  if (/\bnext stage\b/.test(t)) to = current + 1
-  else {
-    const m = t.match(/\bstage\s*(2|3|two|three)\b/)
-    if (m) to = NUM[m[1]]
-  }
-  return to === current + 1 && to <= 3 ? { kind: 'advance', to: to as Stage } : null
 }
 
 /** A section boundary in the continuous chat — also the in-context way to make
@@ -569,6 +553,16 @@ function ChatColumn({ motion }: { motion: Motion }) {
       scroll.stick()
       return
     }
+    if (cmd?.kind === 'back') {
+      setDraft('')
+      setNotice(null)
+      void goToStage(cmd.to)
+      return
+    }
+    if (cmd?.kind === 'skip') {
+      setNotice(`Stage ${cmd.to} builds on Stage ${cmd.to - 1} — move to stage ${stage + 1} first.`)
+      return
+    }
     if (cmd?.kind === 'advance') {
       if (!motion.stageDocs[String(stage) as '1' | '2' | '3']) {
         setNotice('There’s nothing to move on with yet — send some ideas first.')
@@ -625,10 +619,12 @@ function ChatColumn({ motion }: { motion: Motion }) {
               {isCurrent && streaming?.reply && (
                 <ChatBubble role="assistant" content={streaming.reply} />
               )}
-              {isCurrent && busy && !streaming?.reply && (
-                <p className="text-[13px] text-muted-foreground italic">
-                  <ThinkingDots>{advancing ? 'Generating the next stage' : 'Rhetor is working'}</ThinkingDots>
-                </p>
+              {isCurrent && busy && (
+                <TurnProgress
+                  live={streaming}
+                  fallback={advancing ? 'Generating the next stage' : 'Rhetor is working'}
+                  replyShowing={Boolean(streaming?.reply)}
+                />
               )}
               {isCurrent && help && (
                 <StageHelpNote stage={help} onDismiss={() => setHelp(null)} />
@@ -719,7 +715,7 @@ function DocToolbar({ motion, markdown }: { motion: Motion; markdown: string }) 
 }
 
 function DocumentColumn({ motion }: { motion: Motion }) {
-  const { advancing, streaming, goToStage, advanceStage } = useApp()
+  const { advancing, sending, streaming, goToStage, advanceStage } = useApp()
   const stage = motion.currentStage
   const stored = motion.stageDocs[String(stage) as '1' | '2' | '3']
 
@@ -739,7 +735,11 @@ function DocumentColumn({ motion }: { motion: Motion }) {
       >
         {doc ? (
           <>
-            <DocumentView markdown={doc} />
+            {stage === 1 && hasStage1Shape(doc) ? (
+              <Stage1View markdown={doc} streaming={isStreaming} position={motion.position} />
+            ) : (
+              <DocumentView markdown={doc} />
+            )}
             {isStreaming && (
               <span className="ml-0.5 inline-block h-4 w-[2px] animate-pulse bg-accent align-text-bottom" />
             )}
@@ -753,7 +753,8 @@ function DocumentColumn({ motion }: { motion: Motion }) {
                 {prevDone ? (
                   <button
                     onClick={() => void advanceStage()}
-                    className="flex min-h-[32px] items-center gap-[7px] rounded-md border border-accent-500 px-[13px] text-[13.5px] text-accent-800 transition-colors hover:bg-accent-100"
+                    disabled={sending}
+                    className="flex min-h-[32px] items-center gap-[7px] rounded-md border border-accent-500 px-[13px] text-[13.5px] text-accent-800 transition-colors hover:bg-accent-100 disabled:opacity-45"
                   >
                     Generate Stage {stage} <ArrowRight size={16} />
                   </button>

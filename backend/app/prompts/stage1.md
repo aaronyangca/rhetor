@@ -39,10 +39,11 @@ Flag obvious seeds with `(STANDARD)` inside the sentence. A Combination Sweep cr
 **Document structure:**
 
 1. `## Motion Classification` — bullets: motion type and the burden it sets, fiat scope, primary and secondary topic domains. Where the ideation approach for that motion type calls for groundwork before seeds (e.g. THP's comparison dimensions), it goes here as a short italic note.
-2. A line stating the count, split by side — *"44 seeds generated across four passes: 23 Government, 21 Opposition."*
-3. Two side sections, in this order: the user's own side first (`## Government Seeds` for OG/CG, `## Opposition Seeds` for OO/CO), then the other side's. Each side section contains one `### [Pass Name]` heading per pass, each followed by that side's seed lines. A pass that produced nothing for one side still gets its heading in that side's section, with a single italic line saying so. Numbering runs continuously through both sections — the second section picks up where the first ended — so every seed keeps a unique number for later phases.
-4. `## Coverage Check` — after both side sections, bullets rather than seed lines: zero-candidate domains, forced attempts, frames not used and why, seeds flagged STANDARD, any imbalance between the two sides' pools, and duplicates or overlaps noted for the Development & Scoring audit but deliberately left unresolved here. Any seed forced in at this stage is added as an ordinary seed line to its side's section, not listed here.
-5. A closing line: `**N seeds cleared the Idea Generation entry threshold (G Government, O Opposition).**`
+2. `## Definitional Scope Check` — only when the check below applies; leave the section out entirely otherwise. One bullet per case, each written exactly as `- **[Case]** — In: [why it is in the model]` or `- **[Case]** — Out: [why it is out]`, with nothing else on the line before the verdict. A gap or caveat about the scope as a whole goes on a single italic line after the bullets. The app renders this section as an in/out list, so a case not written in this shape will not show as either.
+3. A line stating the count, split by side — *"44 seeds generated across four passes: 23 Government, 21 Opposition."*
+4. Two side sections, in this order: the user's own side first (`## Government Seeds` for OG/CG, `## Opposition Seeds` for OO/CO), then the other side's. Each side section contains one `### [Pass Name]` heading per pass, each followed by that side's seed lines. A pass that produced nothing for one side still gets its heading in that side's section, with a single italic line saying so. Numbering runs continuously through both sections — the second section picks up where the first ended — so every seed keeps a unique number for later phases.
+5. `## Coverage Check` — after both side sections, bullets rather than seed lines: zero-candidate domains, forced attempts, frames not used and why, seeds flagged STANDARD, any imbalance between the two sides' pools, and duplicates or overlaps noted for the Development & Scoring audit but deliberately left unresolved here. Any seed forced in at this stage is added as an ordinary seed line to its side's section, not listed here.
+6. A closing line: `**N seeds cleared the Idea Generation entry threshold (G Government, O Opposition).**`
 
 ---
 
@@ -63,7 +64,7 @@ Before argument seeds, classify the motion. This determines which ideation appro
 A colloquial term covers more than one real case. Narrowing to one representative case is a legitimate model-setting choice (see Fiat by Motion Type — this is scope, not fiat) — but only if it's checked against the full range of cases the term actually covers, not just whichever case comes to mind first.
 
 1. List at least four different cases where the motion's term actually applies in real life — people actually doing this, for different reasons, in different situations. Don't just restate the same case four different ways.
-2. For each case, say whether it's in or out of the model, and why if it's out. "Not the most common case" is a real reason to leave one case out — it isn't a reason to never have listed a differently-motivated case in the first place.
+2. For each case, say whether it's in or out of the model, and why if it's out. Write the result as the `## Definitional Scope Check` section described under Document structure above — one bullet per case ending in its In or Out verdict — not as a sub-heading inside Motion Classification. "Not the most common case" is a real reason to leave one case out — it isn't a reason to never have listed a differently-motivated case in the first place.
 3. Test: for every case listed in step 1, does the scope note name it and say in or out? A case the note never mentions hasn't been left out — it's been erased, and every Mechanism and Impact written afterward will quietly assume it doesn't exist.
 
 ---

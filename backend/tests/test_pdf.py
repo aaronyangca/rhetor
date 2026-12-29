@@ -42,3 +42,27 @@ def test_render_pdf_tolerates_missing_position_and_odd_title():
         markdown_text="# Seeds\n\n1. One idea\n2. Another idea\n",
     )
     assert out.startswith(b"%PDF-")
+
+
+def test_numbered_lists_keep_the_documents_own_numbers():
+    """Stage 1 numbers seeds continuously across both sides; the PDF must too."""
+    from app.pdf import _parse
+
+    md = "## Gov\n\n1. one\n2. two\n\n## Opp\n\n3. three\n4. four\n"
+    assert [b.index for b in _parse(md) if b.kind == "li"] == [1, 2, 3, 4]
+
+
+def test_everything_is_set_in_plain_normal_text(monkeypatch):
+    """Google Docs default "Normal text": no bold, even for headings and labels."""
+    from app import pdf
+
+    styles = []
+    real = pdf._Doc.set_font
+
+    def spy(self, family=None, style="", size=0, *a, **k):
+        styles.append(style)
+        return real(self, family, style, size, *a, **k)
+
+    monkeypatch.setattr(pdf._Doc, "set_font", spy)
+    render_pdf(title="t", position=None, stage=1, markdown_text="## Head\n\n- **Claim.** x\n")
+    assert set(styles) <= {""}

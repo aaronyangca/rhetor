@@ -120,6 +120,30 @@ def test_first_message_sets_title_motion_and_position(keyed_client, motion, fake
     assert updated["stageDocs"]["1"] == "# Document 1"
 
 
+def test_a_guessed_position_is_not_saved(keyed_client, motion, fake_llm):
+    """The model says OG, but the user never wrote a position — don't keep it."""
+    url = f"/api/motions/{motion['id']}/messages"
+    updated = keyed_client.post(url, json={"content": "THW ban private schools"}).get_json()["motion"]
+    assert updated["position"] is None
+
+    # A garbled answer isn't a position either, so the motion is still unstarted
+    # and the next turn still runs the first-turn instructions.
+    keyed_client.post(url, json={"content": "pp"})
+    assert fake_llm[-1]["schema"]["properties"].get("position") is not None
+    stored = keyed_client.get(f"/api/motions/{motion['id']}").get_json()
+    assert stored["position"] is None
+
+    # Naming it in full counts.
+    updated = keyed_client.post(url, json={"content": "opening government"}).get_json()["motion"]
+    assert updated["position"] == "OG"
+
+
+def test_the_schema_lets_the_model_leave_the_position_blank():
+    from app.llm.schemas import FIRST_TURN_SCHEMA
+
+    assert "" in FIRST_TURN_SCHEMA["properties"]["position"]["enum"]
+
+
 def test_second_message_uses_the_plain_turn_schema(keyed_client, motion, fake_llm):
     url = f"/api/motions/{motion['id']}/messages"
     keyed_client.post(url, json={"content": "THW ban private schools, OG"})
@@ -268,3 +292,88 @@ def test_another_users_motion_is_not_found(client, motion, credentials):
 def test_renaming_a_motion(keyed_client, motion):
     response = keyed_client.patch(f"/api/motions/{motion['id']}", json={"title": "Schools, OG"})
     assert response.get_json()["title"] == "Schools, OG"
+
+
+POOL = "## Government Seeds\n\n1. Seed one\n2. Seed two\n\n## Opposition Seeds\n\n3. Seed three\n"
+
+
+@pytest.fixture
+def scripted(keyed_client, motion, monkeypatch):
+    """Model replies played in order; the first turn writes POOL."""
+    replies = [
+        {"reply": "Here's the pool.", "document": POOL, "title": "Ban x",
+         "motionText": "THW ban x", "position": "OG"},
+    ]
+    seen = []
+
+    def fake(**kwargs):
+        seen.append(kwargs)
+        return Generation.from_payload(replies.pop(0))
+
+    monkeypatch.setattr(llm, "generate", fake)
+    url = f"/api/motions/{motion['id']}/messages"
+    keyed_client.post(url, json={"content": "THW ban x, OG"})
+
+    def send(content, reply):
+        replies.append(reply)
+        return keyed_client.post(url, json={"content": content})
+
+    return send, seen
+
+
+def test_a_chat_turn_edits_rather_than_rewrites(scripted):
+    from app.llm.schemas import TURN_SCHEMA
+
+    send, seen = scripted
+    response = send("make seed two sharper", {
+        "reply": "Sharpened seed 2.",
+        "edits": [{"find": "2. Seed two", "replace": "2. Seed two, sharpened"}],
+    })
+    doc = response.get_json()["motion"]["stageDocs"]["1"]
+    assert doc == POOL.replace("2. Seed two", "2. Seed two, sharpened")
+    assert seen[-1]["schema"] is TURN_SCHEMA
+    assert "Never rewrite this document" in seen[-1]["system"]
+
+
+def test_ok_then_changes_nothing(scripted):
+    send, _ = scripted
+    body = send("ok then", {"reply": "Sounds good.", "edits": []}).get_json()["motion"]
+    assert body["stageDocs"]["1"] == POOL
+    assert body["messages"][-1]["content"] == "Sounds good."
+
+
+def test_an_edit_that_does_not_fit_changes_nothing_and_says_so(scripted):
+    send, _ = scripted
+    response = send("cut seed four", {
+        "reply": "Cut it.",
+        "edits": [
+            {"find": "1. Seed one", "replace": "1. Changed"},
+            {"find": "4. Seed four", "replace": ""},  # not in the document
+        ],
+    })
+    assert response.status_code >= 400
+    assert "Nothing was changed" in response.get_json()["error"]["message"]
+
+
+def test_stale_empty_motions_are_swept_from_the_list(app, keyed_client, fake_llm):
+    import uuid
+    from datetime import datetime, timedelta, timezone
+
+    from app.extensions import db
+    from app.models import Motion
+
+    empty = keyed_client.post("/api/motions", json={"provider": "openai"}).get_json()
+    used = keyed_client.post("/api/motions", json={"provider": "openai"}).get_json()
+    keyed_client.post(f"/api/motions/{used['id']}/messages", json={"content": "THW x, OG"})
+    fresh = keyed_client.post("/api/motions", json={"provider": "openai"}).get_json()
+
+    with app.app_context():
+        old = datetime.now(timezone.utc) - timedelta(days=1)
+        for mid in (empty["id"], used["id"]):
+            db.session.get(Motion, uuid.UUID(mid)).updated_at = old
+        db.session.commit()
+
+    ids = {m["id"] for m in keyed_client.get("/api/motions").get_json()}
+    assert empty["id"] not in ids  # old and never written in
+    assert used["id"] in ids  # old, but the user wrote in it
+    assert fresh["id"] in ids  # empty, but just created

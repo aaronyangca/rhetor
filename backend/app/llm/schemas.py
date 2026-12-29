@@ -1,7 +1,8 @@
 """The structured-output contract every chat turn requests.
 
 webapp-design.md § Structured Output Contract: each call returns the chat
-`reply` plus the full `document` that replaces the stage document. The first
+`reply` plus either the whole stage `document` (the first turn, and opening a
+stage) or, on an ordinary chat turn, a list of targeted `edits` to it. The first
 turn of a motion additionally names the motion, position, and sidebar title.
 """
 
@@ -22,7 +23,46 @@ _DOCUMENT = {
     "text, never a diff or excerpt.",
 }
 
+# A chat turn never rewrites the document: it returns targeted edits, applied
+# server-side to the stored text (`llm/edits.py`). Returning the full document
+# every turn made each message slow, and the rewrite drifted — seeds reworded,
+# counts changed — even where nothing had been asked for. `edits` stays
+# required (an empty list means "no change") so strict-mode providers accept it.
+_EDITS = {
+    "type": "array",
+    "description": "Targeted edits to the current document, applied in order. "
+    "Empty list if the message asks for no change (an acknowledgement, a "
+    "question, discussion). Never rewrite or re-type parts the user did not ask "
+    "to change.",
+    "items": {
+        "type": "object",
+        "properties": {
+            "find": {
+                "type": "string",
+                "description": "An exact passage copied from the current "
+                "document — usually one line, a seed, a field or a paragraph — "
+                "long enough to occur only once. Empty string to append at the end.",
+            },
+            "replace": {
+                "type": "string",
+                "description": "What replaces it. Empty string deletes it.",
+            },
+        },
+        "required": ["find", "replace"],
+        "additionalProperties": False,
+    },
+}
+
 TURN_SCHEMA: dict = {
+    "type": "object",
+    "properties": {"reply": _REPLY, "edits": _EDITS},
+    "required": ["reply", "edits"],
+    "additionalProperties": False,
+}
+
+#: Opening a stage — or a chat turn on a stage with no document yet — writes
+#: the whole document.
+ADVANCE_SCHEMA: dict = {
     "type": "object",
     "properties": {"reply": _REPLY, "document": _DOCUMENT},
     "required": ["reply", "document"],
@@ -74,8 +114,14 @@ FIRST_TURN_SCHEMA: dict = {
         },
         "position": {
             "type": "string",
-            "enum": list(POSITIONS),
-            "description": "The BP position the user is preparing.",
+            # "" is allowed on purpose. With only the four positions in the
+            # enum, a user who gave a motion but no position forced the model
+            # to pick one — it guessed OG, the guess was saved, and every later
+            # turn presented it as settled.
+            "enum": [*POSITIONS, ""],
+            "description": "The BP position the user is preparing, exactly as "
+            "they stated it. Empty string if they have not clearly named one of "
+            "OG, OO, CG or CO — never a guess or a default.",
         },
     },
     "required": ["reply", "document", "title", "motionText", "position"],

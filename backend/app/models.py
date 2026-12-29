@@ -125,6 +125,9 @@ class Motion(db.Model):
     # The user message being answered; dropped if the turn fails or is cancelled.
     generation_message_id: Mapped[uuid.UUID | None] = mapped_column()
     generation_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    #: When the in-flight generation began, so a page that opens the motion
+    #: mid-turn can show how long it has really been running.
+    generation_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Why the last turn failed, for a page that wasn't connected to hear it.
     generation_error: Mapped[str | None] = mapped_column(Text)
 

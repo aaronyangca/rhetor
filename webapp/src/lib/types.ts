@@ -56,6 +56,54 @@ export interface GenerationProgress {
   /** Partial text so far; empty when another server process is running it. */
   reply: string
   document: string
+  /** The tail of the model's visible thinking so far. */
+  thinking: string
+  /** What it is doing right now, e.g. "Searching the web", "Thinking". */
+  status: string
+  /** How long it has been running, measured on the server. */
+  elapsedMs: number
+}
+
+/** One field of an in-flight turn. `status` replaces; the rest append. */
+export type StreamField = 'reply' | 'document' | 'thinking' | 'status'
+
+/** An in-flight turn as the workspace shows it. */
+export interface LiveTurn {
+  reply: string
+  document: string
+  thinking: string
+  status: string
+  /** When the turn began, in this browser's clock (ms). 0 if unknown. */
+  startedAt: number
+}
+
+export const EMPTY_LIVE_TURN: LiveTurn = {
+  reply: '',
+  document: '',
+  thinking: '',
+  status: '',
+  startedAt: 0,
+}
+
+/** A turn this page just started. */
+export const freshLiveTurn = (): LiveTurn => ({ ...EMPTY_LIVE_TURN, startedAt: Date.now() })
+
+/** A turn running on the server, as a poll reports it. Keeps the start time
+ *  already known, so the timer doesn't jitter or restart between polls. */
+export function liveTurnFrom(gen: GenerationProgress, prev: LiveTurn | null): LiveTurn {
+  return {
+    reply: gen.reply,
+    document: gen.document,
+    thinking: gen.thinking ?? '',
+    status: gen.status ?? '',
+    startedAt: prev?.startedAt || Date.now() - (gen.elapsedMs ?? 0),
+  }
+}
+
+export function applyDelta(prev: LiveTurn, field: StreamField, text: string): LiveTurn {
+  if (field === 'status') return { ...prev, status: text }
+  if (field !== 'reply' && field !== 'document' && field !== 'thinking') return prev
+  return { ...prev, [field]: prev[field] + text }
 }
 
 export interface Motion extends MotionSummary {

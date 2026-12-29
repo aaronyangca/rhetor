@@ -164,3 +164,37 @@ def test_a_job_whose_server_died_is_reaped(app, keyed_client, motion):
     assert body["generation"] is None
     assert body["generationError"] == generation.SERVER_STOPPED
     assert all(m["content"] != "lost" for m in body["messages"])
+
+
+def test_a_reloaded_page_sees_the_step_and_the_thinking(keyed_client, motion, monkeypatch):
+    release = threading.Event()
+
+    def fake(**kwargs):
+        yield "status", "Searching the web", None
+        yield "status", "Thinking", None
+        yield "thinking", "Weighing seed 3 ", None
+        yield "thinking", "against seed 7.", None
+        release.wait(10)
+        yield "", "", Generation.from_payload(PAYLOAD)
+
+    monkeypatch.setattr(llm, "stream_generation", fake)
+    keyed_client.post(
+        f"/api/motions/{motion['id']}/messages/stream", json={"content": "THW x, OG"}
+    ).close()
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        gen = keyed_client.get(f"/api/motions/{motion['id']}").get_json()["generation"]
+        if gen and gen["thinking"].endswith("seed 7."):
+            break
+        time.sleep(0.05)
+    assert gen["status"] == "Thinking"
+    assert gen["thinking"] == "Weighing seed 3 against seed 7."
+    # The page's timer comes from the server, so switching motions or
+    # reloading doesn't restart it.
+    time.sleep(0.2)
+    later = keyed_client.get(f"/api/motions/{motion['id']}").get_json()["generation"]
+    assert later["elapsedMs"] >= gen["elapsedMs"] + 150
+
+    release.set()
+    wait_until_idle(keyed_client, motion["id"])

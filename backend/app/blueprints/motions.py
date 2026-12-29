@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, Response, jsonify, stream_with_context
 from flask_login import current_user, login_required
-from sqlalchemy import select
+from sqlalchemy import delete, exists, select
 
 from .. import generation, llm
+from ..llm.edits import apply_edits
 from ..errors import ApiError
 from ..llm import catalogue
 from ..extensions import db
@@ -85,16 +86,46 @@ def _clamp_title(title: str) -> str:
     return f"{head or title[:TITLE_MAX]}…"
 
 
+_POSITION_NAMES = {
+    "OG": "opening government",
+    "OO": "opening opposition",
+    "CG": "closing government",
+    "CO": "closing opposition",
+}
+
+
+def _user_named_position(motion: Motion, position: str) -> bool:
+    """Whether the user actually wrote `position` — not just the model saying so.
+
+    The model is told not to guess, but a guessed position is saved for good and
+    then presented to every later turn as settled, so it is checked here too.
+    """
+    name = _POSITION_NAMES.get(position)
+    if name is None:
+        return False
+    pattern = re.compile(rf"\b{position}\b|{name}", re.IGNORECASE)
+    return any(
+        pattern.search(m.content) for m in motion.messages_for_stage(1) if m.role == "user"
+    )
+
+
 def _apply_turn(motion: Motion, stage: int, result) -> ChatMessage:
     """Fold one generation into the motion. Shared by both send paths."""
     if result.title and motion.title == "New motion":
         motion.title = _clamp_title(result.title)
     if result.motion_text and not motion.motion_text:
         motion.motion_text = result.motion_text
-    if result.position and not motion.position:
+    if result.position and not motion.position and _user_named_position(motion, result.position):
         motion.position = result.position
 
-    if result.document:
+    if result.edits is not None:
+        # A chat turn: targeted edits to the stored document, all or none.
+        if result.edits:
+            revised = apply_edits(motion.document(stage) or "", result.edits)
+            if revised != motion.document(stage):
+                motion.set_document(stage, revised)
+                _invalidate_later_stages(motion, stage)
+    elif result.document and result.document.strip():
         motion.set_document(stage, result.document)
         _invalidate_later_stages(motion, stage)
 
@@ -103,9 +134,34 @@ def _apply_turn(motion: Motion, stage: int, result) -> ChatMessage:
     return assistant_message
 
 
+#: An empty motion (no message from the user) untouched for this long is
+#: deleted. The page deletes one as soon as you leave it; this catches the ones
+#: left open when a tab was closed.
+EMPTY_MOTION_TTL = timedelta(hours=6)
+
+
+def _sweep_empty_motions() -> None:
+    has_user_message = exists().where(
+        ChatMessage.motion_id == Motion.id, ChatMessage.role == "user"
+    )
+    result = db.session.execute(
+        delete(Motion)
+        .where(
+            Motion.user_id == current_user.id,
+            Motion.generation_id.is_(None),
+            Motion.updated_at < datetime.now(timezone.utc) - EMPTY_MOTION_TTL,
+            ~has_user_message,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount:
+        db.session.commit()
+
+
 @bp.get("")
 @login_required
 def list_motions():
+    _sweep_empty_motions()
     motions = db.session.scalars(
         select(Motion).where(Motion.user_id == current_user.id).order_by(Motion.updated_at.desc())
     ).all()

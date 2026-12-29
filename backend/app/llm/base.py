@@ -25,6 +25,19 @@ class InvalidProviderKey(LLMError):
 
 
 @dataclass
+class Progress:
+    """Something a provider stream reports besides answer text.
+
+    `kind` is "thinking" (a delta of the model's visible reasoning) or "status"
+    (a short label for the current step, replacing the previous one). Shown
+    while the turn runs; never stored or parsed as part of the answer.
+    """
+
+    kind: str
+    text: str
+
+
+@dataclass
 class Turn:
     """One message of prior conversation, in provider-neutral form."""
 
@@ -58,6 +71,21 @@ def unescape_literal_escapes(text: str) -> str:
     )
 
 
+def _edits(raw) -> list[dict] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        raise LLMError("The model returned its edits in the wrong shape. Send your message again.")
+    return [
+        {
+            "find": unescape_literal_escapes(str(e.get("find", ""))),
+            "replace": unescape_literal_escapes(str(e.get("replace", ""))),
+        }
+        for e in raw
+        if isinstance(e, dict)
+    ]
+
+
 @dataclass
 class Generation:
     """The parsed structured output of one turn."""
@@ -67,6 +95,9 @@ class Generation:
     title: str | None = None
     motion_text: str | None = None
     position: str | None = None
+    #: A chat turn's targeted edits (`find`/`replace`), or None on full-document
+    #: turns. An empty list means "no change".
+    edits: list[dict] | None = None
     raw: dict = field(default_factory=dict)
 
     @classmethod
@@ -79,5 +110,6 @@ class Generation:
             title=payload.get("title"),
             motion_text=payload.get("motionText"),
             position=payload.get("position"),
+            edits=_edits(payload.get("edits")),
             raw=payload,
         )

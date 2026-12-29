@@ -320,8 +320,8 @@ body {
 }
 
 /* -------------------------------------------------------------------------
- * Chat replies (Rhetor's messages). No surface: full column width, a small
- * muted "Rhetor" label sits above this block in the component.
+ * Chat replies (Rhetor's messages). No surface and no name label: full
+ * column width, just prose.
  * ---------------------------------------------------------------------- */
 .chat-prose {
   font-family: var(--font-body);

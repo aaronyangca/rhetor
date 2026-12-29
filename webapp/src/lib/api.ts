@@ -13,6 +13,7 @@ import type {
   MotionSummary,
   Provider,
   Stage,
+  StreamField,
   User,
 } from './types'
 
@@ -70,7 +71,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 /** Text as it arrives, field by field. */
 export interface StreamHandlers {
-  onDelta: (field: 'reply' | 'document', text: string) => void
+  onDelta: (field: StreamField, text: string) => void
 }
 
 /**

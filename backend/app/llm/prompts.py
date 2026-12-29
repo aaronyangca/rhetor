@@ -20,9 +20,16 @@ The user has just stated their motion and position. In addition to producing the
 Stage 1 document, extract the motion text and the BP position (OG, OO, CG, or CO)
 from their message, and write a 3-6 word title for the sidebar.
 
-If the user's message does not clearly contain both a motion and a position, do
+If the user's messages do not clearly contain both a motion and a position, do
 not guess: ask for whichever is missing in `reply`, return an empty `document`,
-and leave `motionText`/`position` as your best reading of what they did give.
+and leave anything they have not given as an empty string.
+
+A position counts as given only when the user has written one of OG, OO, CG or
+CO, or its full name (e.g. "Closing Opposition"). Never assume one — not OG, not
+any default. A reply that names none of them — a typo like "OM", a stray "pp",
+"ok", "sure" — is not a confirmation of anything: say you didn't catch it and
+ask again, listing the four positions. Only produce the document once a
+position has actually been named.
 """.strip()
 
 ADVANCE_INSTRUCTIONS = """
